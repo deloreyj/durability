@@ -1,0 +1,25 @@
+apps/runtime-lab/README.md
+  s_0f516717ea3f83::t_cddd42d6c7d49b 32-55
+apps/runtime-lab/src/durable-objects.ts
+  s_0f516717ea3f83::t_2d107fcfbe7163 7,54-56,68-70,286-293,309-316,327,338-344,512-515,523,528,554-557,567-569,603-610,659-681,710-711,725-727,733-734,749-751
+apps/runtime-lab/src/scenarios.ts
+  s_0f516717ea3f83::t_f15b1b76cd1e49 7,15,20,41,117-129,212-224,271-283,310-312,324-326,482-520,666-694,780-812,838-840
+packages/durability/README.md
+  s_0f516717ea3f83::t_b69a03292acdbb 118-152,168-174,184-193,230-244,257
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.10",
+  "base_commit_sha": "4624dd1c3ef78393d820da1c05db6524a2f93906",
+  "prompts": {},
+  "sessions": {
+    "s_0f516717ea3f83": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "019f76f3-f661-7d1f-ab3e-d359921f3779",
+        "model": "gpt-5.6-sol"
+      },
+      "human_author": "James Delorey <jdelorey@cloudflare.com>"
+    }
+  }
+}
