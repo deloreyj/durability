@@ -39,7 +39,7 @@ The interactive runtime lab drives the package through real SQLite-backed Durabl
 pnpm lab
 ```
 
-Open `http://localhost:8787` and run individual failure scenarios or the entire matrix. The lab forces object resets, failures around external side-effect boundaries, timeouts, terminal errors, duplicate registration, named-alarm replacement, eviction recovery, and concurrent retry bursts. Each scenario compares the package's persisted state with a separate Durable Object that acts as the external side-effect ledger.
+Open `http://localhost:8787` and run individual failure scenarios or the entire matrix. The lab forces object resets, failures around external side-effect boundaries, invalid post-effect results, retry-policy errors, timeouts, terminal errors, duplicate registration, named-alarm replacement, eviction recovery, and concurrent retry bursts. Each scenario compares the package's persisted state with a separate Durable Object that acts as the external side-effect ledger.
 
 Run the same scenarios headlessly:
 

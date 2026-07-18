@@ -29,8 +29,20 @@ export type DurableCall<Payload> = {
   signal: AbortSignal;
 };
 
+/** A value that can be represented without loss by JSON. */
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
 /**
  * A function that executes one attempt of a durable operation.
+ *
+ * Results must be {@link JsonValue}, `undefined`, or `void` unless the method
+ * configures a {@link DurableResultCodec}.
  *
  * @example
  * ```ts
@@ -100,6 +112,18 @@ const alarmHandlerSchema = z.custom<DurableAlarmHandler>(
 );
 
 /**
+ * Converts a custom handler result to and from durability's persisted JSON
+ * domain. Both functions must be deterministic and must not perform side
+ * effects.
+ */
+export type DurableResultCodec<Result> = {
+  /** Converts the handler result to a JSON-compatible persisted value. */
+  serialize: (result: Result) => JsonValue | undefined;
+  /** Reconstructs the handler result returned by `getResult`. */
+  deserialize: (value: JsonValue | undefined) => Result;
+};
+
+/**
  * Execution policy overrides for one durable operation method.
  *
  * @example
@@ -110,15 +134,25 @@ const alarmHandlerSchema = z.custom<DurableAlarmHandler>(
  * };
  * ```
  */
-export type DurabilityMethodOptions = {
+export type DurabilityMethodOptions<Result = unknown> = {
   /** Maximum duration of one attempt in milliseconds. */
   attemptTimeoutMs?: number;
+  /** Codec required when this method returns a custom, non-JSON type. */
+  resultCodec?: DurableResultCodec<Result>;
   /** Retry policy overrides for this method. */
   retries?: DurabilityRetryOptions;
 };
 
+const functionSchema = z.custom<(...args: never[]) => unknown>(
+  (value) => typeof value === 'function'
+);
+const resultCodecSchema = z.object({
+  serialize: functionSchema,
+  deserialize: functionSchema,
+});
 const durabilityMethodOptionsSchema = z.object({
   attemptTimeoutMs: z.number().optional(),
+  resultCodec: resultCodecSchema.optional(),
   retries: z
     .object({
       delay: z
@@ -132,16 +166,19 @@ const durabilityMethodOptionsSchema = z.object({
 });
 
 /** Execution policy overrides for one named alarm. */
-export type DurabilityAlarmMethodOptions = DurabilityMethodOptions & {
+export type DurabilityAlarmMethodOptions = Omit<
+  DurabilityMethodOptions,
+  'resultCodec'
+> & {
   /** Retry timed-out attempts only when their side effects are idempotent or reconciled. */
   retryTimeouts?: boolean;
 };
 
-const durabilityAlarmMethodOptionsSchema = durabilityMethodOptionsSchema.extend(
-  {
+const durabilityAlarmMethodOptionsSchema = durabilityMethodOptionsSchema
+  .omit({ resultCodec: true })
+  .extend({
     retryTimeouts: z.boolean().optional(),
-  }
-);
+  });
 
 /**
  * Configuration for a durability instance.
@@ -181,9 +218,11 @@ export type DurabilityOptions<
   /** Maximum duration of one handler attempt. Defaults to 5 minutes. */
   attemptTimeoutMs?: number;
   /** Execution policy overrides keyed by handler name. */
-  methods?: Partial<
-    Record<Extract<keyof Handlers, string>, DurabilityMethodOptions>
-  >;
+  methods?: Partial<{
+    [Operation in Extract<keyof Handlers, string>]: DurabilityMethodOptions<
+      HandlerResult<Handlers[Operation]>
+    >;
+  }>;
   /** Retry policy shared by handlers without a method-level override. */
   retries?: DurabilityRetryOptions;
 };
@@ -193,6 +232,38 @@ type HandlerPayload<Handler> = Handler extends (
 ) => unknown
   ? Payload
   : never;
+
+/** Stable classification persisted for an operation or named-alarm failure. */
+export type DurableFailureClassification =
+  | 'handler_error'
+  | 'handler_timeout'
+  | 'payload_decode_error'
+  | 'payload_version_error'
+  | 'result_serialization_error'
+  | 'retry_policy_error';
+
+const failureClassificationSchema = z.enum([
+  'handler_error',
+  'handler_timeout',
+  'payload_decode_error',
+  'payload_version_error',
+  'result_serialization_error',
+  'retry_policy_error',
+]);
+
+/** Operator-facing details for the most recent persisted failure. */
+export type DurableFailureDetails = {
+  /** Stable machine-readable failure classification. */
+  classification: DurableFailureClassification;
+  /** Serialized error class name. */
+  name: string;
+  /** Sanitized error message. */
+  message: string;
+  /** Whether the handler may have completed an external effect. */
+  outcomeMayBeUnknown: boolean;
+  /** Suggested safe next action, when one is available. */
+  remediation: string | null;
+};
 
 type CallRow = {
   id: string;
@@ -204,6 +275,9 @@ type CallRow = {
   next_attempt_at: number;
   last_error: string | null;
   last_error_name: string | null;
+  failure_kind: DurableFailureClassification | null;
+  outcome_may_be_unknown: number;
+  failure_remediation: string | null;
 };
 
 const alarmRowSchema = z.object({
@@ -215,6 +289,9 @@ const alarmRowSchema = z.object({
   attempt: z.number().int().nonnegative(),
   last_error: z.string().nullable(),
   last_error_name: z.string().nullable(),
+  failure_kind: failureClassificationSchema.nullable(),
+  outcome_may_be_unknown: z.number().int().min(0).max(1),
+  failure_remediation: z.string().nullable(),
 });
 const alarmAttemptSchema = alarmRowSchema.pick({ attempt: true });
 const alarmGenerationSchema = alarmRowSchema.pick({ generation_id: true });
@@ -262,14 +339,16 @@ export type DurableOperationResult<Result> =
       nextAttemptAt: number;
       /** The previous attempt's error message, or null before the first attempt. */
       lastError: string | null;
+      /** Classified details for the previous attempt, or null before the first attempt. */
+      lastFailure: DurableFailureDetails | null;
     }
   | {
-      /** The operation exhausted its attempts or failed with a non-retryable error. */
+      /** The operation exhausted its attempts or reached a deterministic terminal failure. */
       status: 'failed';
-      /** The number of attempts that were started. */
+      /** The number of handler attempts that were started. */
       attempt: number;
-      /** The terminal error's serialized name and message. */
-      error: { name: string; message: string };
+      /** The terminal error and its safety classification. */
+      error: DurableFailureDetails;
     }
   | {
       /** The operation completed successfully. */
@@ -278,7 +357,16 @@ export type DurableOperationResult<Result> =
       result: Result;
     };
 
-/** Registers calls for one handler and reads their persisted results. */
+/** Options for explicitly replaying a terminal operation. */
+export type DurableReplayOptions = {
+  /**
+   * Required when the previous handler may have completed an external effect.
+   * Setting this does not make that effect safe; reconcile or deduplicate it first.
+   */
+  acknowledgeUnknownOutcome?: boolean;
+};
+
+/** Registers calls, reads results, and explicitly replays terminal calls. */
 type DurableOperation<Handler> = ((
   input: DurableOperationInput<Handler>
 ) => Promise<void>) & {
@@ -286,6 +374,11 @@ type DurableOperation<Handler> = ((
   getResult: (
     idempotencyKey: string
   ) => Promise<DurableOperationResult<HandlerResult<Handler>>>;
+  /** Starts a new retry budget for a terminal call. */
+  replay: (
+    idempotencyKey: string,
+    options?: DurableReplayOptions
+  ) => Promise<void>;
 };
 
 /**
@@ -326,9 +419,21 @@ export type Durability<
 const tableName = 'durability_calls';
 const alarmTableName = 'durability_alarms';
 const migrationTableName = 'durability_migrations';
+const storedValueVersion = 1;
 const storedValueSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('value'), value: z.json() }),
-  z.object({ kind: z.literal('undefined') }),
+  z
+    .object({
+      version: z.literal(storedValueVersion),
+      kind: z.literal('value'),
+      value: z.json(),
+    })
+    .strict(),
+  z
+    .object({
+      version: z.literal(storedValueVersion),
+      kind: z.literal('undefined'),
+    })
+    .strict(),
 ]);
 /**
  * Ordered SQLite migrations for the tables owned by durability.
@@ -396,6 +501,52 @@ export const durabilityMigrations = [
     down: `
       DROP INDEX IF EXISTS durability_alarms_pending_idx;
       DROP TABLE IF EXISTS durability_alarms;
+    `,
+  },
+  {
+    name: 'durability_0004_failure_taxonomy',
+    up: `
+      ALTER TABLE durability_calls ADD COLUMN failure_kind TEXT
+        CHECK (failure_kind IS NULL OR failure_kind IN (
+          'handler_error', 'handler_timeout', 'payload_decode_error',
+          'payload_version_error', 'result_serialization_error',
+          'retry_policy_error'
+        ));
+      ALTER TABLE durability_calls ADD COLUMN outcome_may_be_unknown INTEGER
+        NOT NULL DEFAULT 0 CHECK (outcome_may_be_unknown IN (0, 1));
+      ALTER TABLE durability_calls ADD COLUMN failure_remediation TEXT;
+      ALTER TABLE durability_alarms ADD COLUMN failure_kind TEXT
+        CHECK (failure_kind IS NULL OR failure_kind IN (
+          'handler_error', 'handler_timeout', 'payload_decode_error',
+          'payload_version_error', 'result_serialization_error',
+          'retry_policy_error'
+        ));
+      ALTER TABLE durability_alarms ADD COLUMN outcome_may_be_unknown INTEGER
+        NOT NULL DEFAULT 0 CHECK (outcome_may_be_unknown IN (0, 1));
+      ALTER TABLE durability_alarms ADD COLUMN failure_remediation TEXT;
+      UPDATE durability_calls
+      SET payload = json_set(payload, '$.version', 1)
+      WHERE CASE WHEN json_valid(payload) THEN
+        json_type(payload, '$') = 'object'
+        AND json_extract(payload, '$.version') IS NULL
+        AND json_extract(payload, '$.kind') IN ('value', 'undefined')
+      ELSE 0 END;
+      UPDATE durability_calls
+      SET result = json_set(result, '$.version', 1)
+      WHERE result IS NOT NULL
+        AND CASE WHEN json_valid(result) THEN
+          json_type(result, '$') = 'object'
+          AND json_extract(result, '$.version') IS NULL
+          AND json_extract(result, '$.kind') IN ('value', 'undefined')
+        ELSE 0 END;
+    `,
+    down: `
+      ALTER TABLE durability_alarms DROP COLUMN failure_remediation;
+      ALTER TABLE durability_alarms DROP COLUMN outcome_may_be_unknown;
+      ALTER TABLE durability_alarms DROP COLUMN failure_kind;
+      ALTER TABLE durability_calls DROP COLUMN failure_remediation;
+      ALTER TABLE durability_calls DROP COLUMN outcome_may_be_unknown;
+      ALTER TABLE durability_calls DROP COLUMN failure_kind;
     `,
   },
 ] satisfies DurableMigrations;
@@ -544,6 +695,123 @@ export class DurableAlarmTimeoutError extends Error {
   }
 }
 
+const resultSerializationRemediation =
+  'Fix the handler result or its result codec. Reconcile external effects before replaying with acknowledgeUnknownOutcome.';
+const retryPolicyRemediation =
+  'Fix the retry delay callback, then explicitly replay the terminal operation or reschedule the named alarm.';
+const payloadRemediation =
+  'Repair or migrate the stored payload before explicitly replaying the operation.';
+
+/**
+ * Terminal error recorded when a handler returned a value outside its configured
+ * persisted result domain. The raw result and codec error are deliberately not
+ * attached.
+ */
+export class DurableResultSerializationError extends Error {
+  readonly outcomeMayBeUnknown = true;
+  readonly remediation = resultSerializationRemediation;
+
+  constructor(
+    readonly operation: string,
+    readonly attempt: number
+  ) {
+    super(
+      `Durable operation "${operation}" could not serialize its result on attempt ${attempt}; the handler will not be retried automatically because its external outcome may be unknown`
+    );
+    this.name = 'DurableResultSerializationError';
+  }
+}
+
+/** Terminal error recorded when a retry delay callback throws or is invalid. */
+export class DurableRetryPolicyError extends Error {
+  readonly remediation = retryPolicyRemediation;
+
+  constructor(
+    readonly target: 'operation' | 'named_alarm',
+    readonly operation: string,
+    readonly attempt: number
+  ) {
+    const label = target === 'operation' ? 'operation' : 'named alarm';
+    super(
+      `Retry policy for ${label} "${operation}" failed after attempt ${attempt}; automatic retries were stopped`
+    );
+    this.name = 'DurableRetryPolicyError';
+  }
+}
+
+/** Terminal error recorded when a stored operation payload cannot be decoded. */
+export class DurablePayloadDecodeError extends Error {
+  readonly remediation = payloadRemediation;
+
+  constructor(readonly operation: string) {
+    super(
+      `Stored payload for durable operation "${operation}" could not be decoded; the handler was not started`
+    );
+    this.name = 'DurablePayloadDecodeError';
+  }
+}
+
+/** Terminal error recorded when a stored payload uses no supported version. */
+export class DurablePayloadVersionError extends Error {
+  readonly remediation = payloadRemediation;
+
+  constructor(readonly operation: string) {
+    super(
+      `Stored payload for durable operation "${operation}" has an unsupported or missing version; the handler was not started`
+    );
+    this.name = 'DurablePayloadVersionError';
+  }
+}
+
+/** Error thrown when a newly registered payload is not JSON-compatible. */
+export class DurablePayloadSerializationError extends Error {
+  constructor(readonly operation: string) {
+    super(
+      `Payload for durable operation "${operation}" is not JSON-serializable`
+    );
+    this.name = 'DurablePayloadSerializationError';
+  }
+}
+
+/** Error thrown when a persisted custom result cannot be reconstructed. */
+export class DurableResultDeserializationError extends Error {
+  constructor(readonly operation: string) {
+    super(
+      `Persisted result for durable operation "${operation}" could not be deserialized`
+    );
+    this.name = 'DurableResultDeserializationError';
+  }
+}
+
+/** Error thrown when replay is requested for a missing or non-terminal call. */
+export class DurableReplayError extends Error {
+  constructor(id: string, status: 'not_found' | 'pending' | 'completed') {
+    super(
+      `Durable call "${id}" cannot be replayed while status is "${status}"`
+    );
+    this.name = 'DurableReplayError';
+  }
+}
+
+/** Error thrown when replay could duplicate an external effect without consent. */
+export class DurableReplayRequiresAcknowledgementError extends Error {
+  constructor(
+    readonly operation: string,
+    readonly id: string
+  ) {
+    super(
+      `Durable call "${id}" for operation "${operation}" may have completed an external effect; replay requires acknowledgeUnknownOutcome: true`
+    );
+    this.name = 'DurableReplayRequiresAcknowledgementError';
+  }
+}
+
+class StoredValueFormatError extends Error {
+  constructor(readonly kind: 'decode' | 'version') {
+    super('Stored value is invalid');
+  }
+}
+
 /**
  * Error thrown when an idempotency key is reused for another operation.
  *
@@ -569,6 +837,162 @@ export class DuplicateDurableCallError extends Error {
     this.name = 'DuplicateDurableCallError';
   }
 }
+
+type IsAny<Value> = 0 extends 1 & Value ? true : false;
+type IsJsonCompatible<Value> =
+  IsAny<Value> extends true
+    ? false
+    : [Value] extends [never]
+      ? true
+      : [Value] extends [JsonValue | undefined | void]
+        ? true
+        : Value extends (...args: never[]) => unknown
+          ? false
+          : Value extends readonly (infer Item)[]
+            ? IsJsonCompatible<Item>
+            : Value extends object
+              ? false extends {
+                  [Key in keyof Value]-?: IsJsonCompatible<Value[Key]>;
+                }[keyof Value]
+                ? false
+                : true
+              : false;
+
+type UnsupportedResultKeys<Handlers extends HandlerMap> = {
+  [Operation in Extract<
+    keyof Handlers,
+    string
+  >]: false extends IsJsonCompatible<HandlerResult<Handlers[Operation]>>
+    ? Operation
+    : never;
+}[Extract<keyof Handlers, string>];
+
+type RequiredResultCodecMethods<Handlers extends HandlerMap> = {
+  [Operation in UnsupportedResultKeys<Handlers>]-?: DurabilityMethodOptions<
+    HandlerResult<Handlers[Operation]>
+  > & {
+    resultCodec: DurableResultCodec<HandlerResult<Handlers[Operation]>>;
+  };
+};
+
+type CreateDurabilityOptions<
+  Handlers extends HandlerMap,
+  AlarmNames extends string,
+> = DurabilityOptions<Handlers, AlarmNames> &
+  ([UnsupportedResultKeys<Handlers>] extends [never]
+    ? unknown
+    : {
+        methods: NonNullable<DurabilityOptions<Handlers>['methods']> &
+          RequiredResultCodecMethods<Handlers>;
+      });
+
+type CreateDurabilityOptionsArguments<
+  Handlers extends HandlerMap,
+  AlarmNames extends string,
+> = [UnsupportedResultKeys<Handlers>] extends [never]
+  ? [options?: CreateDurabilityOptions<Handlers, AlarmNames>]
+  : [options: CreateDurabilityOptions<Handlers, AlarmNames>];
+
+const assertJsonValue: (
+  value: unknown,
+  ancestors?: WeakSet<object>
+) => asserts value is JsonValue = (value, ancestors = new WeakSet()) => {
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'boolean'
+  ) {
+    return;
+  }
+  if (typeof value === 'number') {
+    if (Number.isFinite(value)) {
+      return;
+    }
+    throw new TypeError('JSON numbers must be finite');
+  }
+  if (typeof value !== 'object') {
+    throw new TypeError('Value is outside the supported JSON domain');
+  }
+  if (ancestors.has(value)) {
+    throw new TypeError('Cyclic values are outside the supported JSON domain');
+  }
+
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      if (Object.getOwnPropertySymbols(value).length > 0) {
+        throw new TypeError('JSON arrays cannot contain symbol properties');
+      }
+      for (let index = 0; index < value.length; index += 1) {
+        if (!Object.prototype.hasOwnProperty.call(value, index)) {
+          throw new TypeError('Sparse arrays are outside the JSON domain');
+        }
+        assertJsonValue(value[index], ancestors);
+      }
+      const expectedKeys = new Set(
+        Array.from({ length: value.length }, (_item, index) => String(index))
+      );
+      if (Object.keys(value).some((key) => !expectedKeys.has(key))) {
+        throw new TypeError('JSON arrays cannot contain named properties');
+      }
+      return;
+    }
+
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new TypeError('Class instances are outside the JSON domain');
+    }
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new TypeError('JSON objects cannot contain symbol properties');
+    }
+    for (const key of Object.keys(value)) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !('value' in descriptor)) {
+        throw new TypeError('JSON objects cannot contain accessors');
+      }
+      assertJsonValue(descriptor.value, ancestors);
+    }
+  } finally {
+    ancestors.delete(value);
+  }
+};
+
+const serializeStoredValue = (value: unknown): string => {
+  if (value === undefined) {
+    return JSON.stringify({ version: storedValueVersion, kind: 'undefined' });
+  }
+  assertJsonValue(value);
+  return JSON.stringify({
+    version: storedValueVersion,
+    kind: 'value',
+    value,
+  });
+};
+
+const deserializeStoredValue = (value: string): JsonValue | undefined => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new StoredValueFormatError('decode');
+  }
+
+  if (typeof parsed !== 'object' || parsed === null) {
+    throw new StoredValueFormatError('decode');
+  }
+  if (
+    !Object.prototype.hasOwnProperty.call(parsed, 'version') ||
+    Reflect.get(parsed, 'version') !== storedValueVersion
+  ) {
+    throw new StoredValueFormatError('version');
+  }
+
+  const stored = storedValueSchema.safeParse(parsed);
+  if (!stored.success) {
+    throw new StoredValueFormatError('decode');
+  }
+  return stored.data.kind === 'undefined' ? undefined : stored.data.value;
+};
 
 /**
  * Creates typed, alarm-backed durable methods from an operation handler map.
@@ -616,8 +1040,12 @@ export const createDurability = <
 >(
   context: Pick<DurableObjectState, 'storage'>,
   handlers: Handlers,
-  options: DurabilityOptions<Handlers, AlarmNames> = {}
+  ...optionsArguments: CreateDurabilityOptionsArguments<Handlers, AlarmNames>
 ): Durability<Handlers, AlarmNames> => {
+  const options = (optionsArguments[0] ?? {}) as DurabilityOptions<
+    Handlers,
+    AlarmNames
+  >;
   migrateDurability(context);
   const qb = new DOQB(context.storage.sql);
 
@@ -636,6 +1064,9 @@ export const createDurability = <
     options.retries?.delay ??
     ((attempt: number) => jitter(exponential(attempt)));
   const defaultMaxAttempts = options.retries?.maxAttempts ?? 5;
+  if (typeof defaultRetryDelay !== 'function') {
+    throw new TypeError('retries.delay must be a function');
+  }
   if (!Number.isInteger(alarmConcurrency) || alarmConcurrency < 1) {
     throw new RangeError('alarmConcurrency must be a positive integer');
   }
@@ -649,10 +1080,14 @@ export const createDurability = <
     throw new RangeError('retries.maxAttempts must be a positive integer');
   }
 
-  const methodOptions = (options.methods ?? {}) as Record<
-    string,
-    DurabilityMethodOptions | undefined
-  >;
+  const methodOptions = Object.fromEntries(
+    Object.entries(options.methods ?? {}).map(([operation, method]) => [
+      operation,
+      method === undefined
+        ? undefined
+        : durabilityMethodOptionsSchema.parse(method),
+    ])
+  ) as Record<string, DurabilityMethodOptions | undefined>;
   for (const [operation, method] of Object.entries(methodOptions)) {
     if (
       method?.attemptTimeoutMs !== undefined &&
@@ -707,6 +1142,7 @@ export const createDurability = <
       attemptTimeoutMs: method?.attemptTimeoutMs ?? defaultAttemptTimeoutMs,
       delay: method?.retries?.delay ?? defaultRetryDelay,
       maxAttempts: method?.retries?.maxAttempts ?? defaultMaxAttempts,
+      resultCodec: method?.resultCodec,
     };
   };
 
@@ -737,17 +1173,85 @@ export const createDurability = <
     );
   };
 
-  const serialize = (value: unknown): string =>
-    JSON.stringify(
-      value === undefined
-        ? { kind: 'undefined' }
-        : { kind: 'value', value: z.json().parse(value) }
-    );
+  const describeError = (error: unknown): { name: string; message: string } => {
+    if (error instanceof Error) {
+      return {
+        name: error.name || 'Error',
+        message: error.message || 'Durable operation failed',
+      };
+    }
+    if (
+      typeof error === 'string' ||
+      typeof error === 'number' ||
+      typeof error === 'boolean'
+    ) {
+      return { name: 'Error', message: String(error) };
+    }
+    return { name: 'Error', message: 'Durable handler failed' };
+  };
 
-  const deserialize = (value: string): unknown => {
-    const parsed: unknown = JSON.parse(value);
-    const stored = storedValueSchema.parse(parsed);
-    return stored.kind === 'undefined' ? undefined : stored.value;
+  const remediationFor = (
+    classification: DurableFailureClassification
+  ): string | null => {
+    switch (classification) {
+      case 'result_serialization_error':
+        return resultSerializationRemediation;
+      case 'retry_policy_error':
+        return retryPolicyRemediation;
+      case 'payload_decode_error':
+      case 'payload_version_error':
+        return payloadRemediation;
+      case 'handler_error':
+      case 'handler_timeout':
+        return null;
+    }
+  };
+
+  const failureFromRow = (
+    row: Pick<
+      CallRow,
+      | 'last_error'
+      | 'last_error_name'
+      | 'failure_kind'
+      | 'outcome_may_be_unknown'
+      | 'failure_remediation'
+    >
+  ): DurableFailureDetails | null => {
+    if (row.last_error === null) {
+      return null;
+    }
+    const classification = row.failure_kind ?? 'handler_error';
+    return {
+      classification,
+      name: row.last_error_name ?? 'Error',
+      message: row.last_error,
+      outcomeMayBeUnknown: row.outcome_may_be_unknown === 1,
+      remediation: row.failure_remediation ?? remediationFor(classification),
+    };
+  };
+
+  const serializeResult = (
+    operation: string,
+    attempt: number,
+    result: unknown
+  ): string => {
+    try {
+      const codec = executionPolicy(operation).resultCodec;
+      const persisted = codec ? codec.serialize(result) : result;
+      return serializeStoredValue(persisted);
+    } catch {
+      throw new DurableResultSerializationError(operation, attempt);
+    }
+  };
+
+  const deserializeResult = (operation: string, value: string): unknown => {
+    try {
+      const persisted = deserializeStoredValue(value);
+      const codec = executionPolicy(operation).resultCodec;
+      return codec ? codec.deserialize(persisted) : persisted;
+    } catch {
+      throw new DurableResultDeserializationError(operation);
+    }
   };
 
   const getCall = (id: string): CallRow | undefined =>
@@ -773,15 +1277,19 @@ export const createDurability = <
         attempt: call.attempt,
         nextAttemptAt: call.next_attempt_at,
         lastError: call.last_error,
+        lastFailure: failureFromRow(call),
       };
     }
     if (call.status === 'failed') {
       return {
         status: 'failed',
         attempt: call.attempt,
-        error: {
-          name: call.last_error_name ?? 'Error',
-          message: call.last_error ?? 'Durable operation failed',
+        error: failureFromRow(call) ?? {
+          classification: 'handler_error',
+          name: 'Error',
+          message: 'Durable operation failed',
+          outcomeMayBeUnknown: false,
+          remediation: null,
         },
       };
     }
@@ -790,7 +1298,10 @@ export const createDurability = <
         `Completed durable call "${idempotencyKey}" has no result`
       );
     }
-    return { status: 'completed', result: deserialize(call.result) };
+    return {
+      status: 'completed',
+      result: deserializeResult(operation, call.result),
+    };
   };
 
   const listDueIds = (now: number, limit: number): string[] =>
@@ -905,6 +1416,100 @@ export const createDurability = <
     }
   };
 
+  const persistCallFailure = async (input: {
+    id: string;
+    status: 'pending' | 'failed';
+    attempt: number;
+    nextAttemptAt: number;
+    error: unknown;
+    classification: DurableFailureClassification;
+    outcomeMayBeUnknown?: boolean;
+    remediation?: string | null;
+  }): Promise<void> => {
+    const described = describeError(input.error);
+    await context.storage.transaction(async (transaction) => {
+      qb.update({
+        tableName,
+        data: {
+          status: input.status,
+          attempt: input.attempt,
+          next_attempt_at: input.nextAttemptAt,
+          last_error: described.message,
+          last_error_name: described.name,
+          failure_kind: input.classification,
+          outcome_may_be_unknown: input.outcomeMayBeUnknown ? 1 : 0,
+          failure_remediation:
+            input.remediation ?? remediationFor(input.classification),
+        },
+        where: { conditions: 'id = ?', params: [input.id] },
+      }).execute();
+      await reconcileAlarm(transaction);
+    });
+  };
+
+  const persistAlarmFailure = async (input: {
+    row: AlarmRow;
+    status: 'pending' | 'failed';
+    nextAttemptAt: number;
+    error: unknown;
+    classification: DurableFailureClassification;
+    outcomeMayBeUnknown?: boolean;
+    remediation?: string | null;
+  }): Promise<void> => {
+    const described = describeError(input.error);
+    await context.storage.transaction(async (transaction) => {
+      const current = alarmGenerationSchema.optional().parse(
+        context.storage.sql
+          .exec<Pick<AlarmRow, 'generation_id'>>(
+            `UPDATE durability_alarms
+             SET status = ?,
+                 next_attempt_at = ?,
+                 last_error = ?,
+                 last_error_name = ?,
+                 failure_kind = ?,
+                 outcome_may_be_unknown = ?,
+                 failure_remediation = ?
+             WHERE name = ? AND generation_id = ?
+             RETURNING generation_id`,
+            input.status,
+            input.nextAttemptAt,
+            described.message,
+            described.name,
+            input.classification,
+            input.outcomeMayBeUnknown ? 1 : 0,
+            input.remediation ?? remediationFor(input.classification),
+            input.row.name,
+            input.row.generation_id
+          )
+          .toArray()[0]
+      );
+      if (current) {
+        await reconcileAlarm(transaction);
+      }
+    });
+  };
+
+  const evaluateRetryDelay = (
+    target: 'operation' | 'named_alarm',
+    operation: string,
+    attempt: number,
+    delay: (attempt: number) => number
+  ):
+    | { nextAttemptAt: number; error?: never }
+    | { nextAttemptAt?: never; error: DurableRetryPolicyError } => {
+    try {
+      const baseDelay = delay(attempt);
+      if (!Number.isFinite(baseDelay) || baseDelay < 0) {
+        throw new TypeError('Retry delay must be non-negative and finite');
+      }
+      return { nextAttemptAt: Date.now() + Math.round(baseDelay) };
+    } catch {
+      return {
+        error: new DurableRetryPolicyError(target, operation, attempt),
+      };
+    }
+  };
+
   const armForHandoff = async (timestamp: number) => {
     await context.storage.transaction(async (transaction) => {
       const currentAlarm = await transaction.getAlarm();
@@ -943,7 +1548,10 @@ export const createDurability = <
             next_attempt_at = excluded.next_attempt_at,
             attempt = 0,
             last_error = NULL,
-            last_error_name = NULL`,
+            last_error_name = NULL,
+            failure_kind = NULL,
+            outcome_may_be_unknown = 0,
+            failure_remediation = NULL`,
         name,
         crypto.randomUUID(),
         scheduledTime,
@@ -995,6 +1603,7 @@ export const createDurability = <
       const policy = alarmExecutionPolicy(row.name);
       const controller = new AbortController();
       let timeout: ReturnType<typeof setTimeout> | undefined;
+      let handlerSucceeded = false;
       try {
         const handler = alarmHandlers.get(row.name);
         if (!handler) {
@@ -1034,52 +1643,65 @@ export const createDurability = <
         });
 
         await Promise.race([handlerResult, timeoutResult]);
+        handlerSucceeded = true;
+      } catch (error) {
+        const timedOut = error instanceof DurableAlarmTimeoutError;
+        const classification: DurableFailureClassification = timedOut
+          ? 'handler_timeout'
+          : 'handler_error';
+        const terminal =
+          isNonRetryable(error) ||
+          updated.attempt >= policy.maxAttempts ||
+          (timedOut && !policy.retryTimeouts);
+
+        if (terminal) {
+          await persistAlarmFailure({
+            row,
+            status: 'failed',
+            nextAttemptAt: Date.now(),
+            error,
+            classification,
+            outcomeMayBeUnknown: timedOut,
+          });
+        } else {
+          const retry = evaluateRetryDelay(
+            'named_alarm',
+            row.name,
+            updated.attempt,
+            policy.delay
+          );
+          if (retry.error) {
+            await persistAlarmFailure({
+              row,
+              status: 'failed',
+              nextAttemptAt: Date.now(),
+              error: retry.error,
+              classification: 'retry_policy_error',
+            });
+          } else {
+            await persistAlarmFailure({
+              row,
+              status: 'pending',
+              nextAttemptAt: retry.nextAttemptAt,
+              error,
+              classification,
+              outcomeMayBeUnknown: timedOut,
+            });
+          }
+        }
+      } finally {
+        if (timeout !== undefined) {
+          clearTimeout(timeout);
+        }
+      }
+
+      if (handlerSucceeded) {
         context.storage.sql.exec(
           `DELETE FROM durability_alarms
              WHERE name = ? AND generation_id = ?`,
           row.name,
           row.generation_id
         );
-      } catch (error) {
-        const terminal =
-          isNonRetryable(error) ||
-          updated.attempt >= policy.maxAttempts ||
-          (error instanceof DurableAlarmTimeoutError && !policy.retryTimeouts);
-        const baseDelay = terminal ? 0 : policy.delay(updated.attempt);
-        if (!Number.isFinite(baseDelay) || baseDelay < 0) {
-          throw new RangeError(
-            `Retry delay for named alarm "${row.name}" must be a non-negative finite number`
-          );
-        }
-        const nextAttemptAt = Date.now() + Math.round(baseDelay);
-        await context.storage.transaction(async (transaction) => {
-          const current = alarmGenerationSchema.optional().parse(
-            context.storage.sql
-              .exec<Pick<AlarmRow, 'generation_id'>>(
-                `UPDATE durability_alarms
-                 SET status = ?,
-                     next_attempt_at = ?,
-                     last_error = ?,
-                     last_error_name = ?
-                 WHERE name = ? AND generation_id = ?
-                 RETURNING generation_id`,
-                terminal ? 'failed' : 'pending',
-                nextAttemptAt,
-                error instanceof Error ? error.message : String(error),
-                error instanceof Error ? error.name : 'Error',
-                row.name,
-                row.generation_id
-              )
-              .toArray()[0]
-          );
-          if (current) {
-            await reconcileAlarm(transaction);
-          }
-        });
-      } finally {
-        if (timeout !== undefined) {
-          clearTimeout(timeout);
-        }
       }
       return undefined;
     })().finally(() => {
@@ -1111,10 +1733,33 @@ export const createDurability = <
         if (call.result === null) {
           throw new Error(`Completed durable call "${id}" has no result`);
         }
-        return deserialize(call.result);
+        return deserializeResult(call.operation, call.result);
       }
       if (call.status === 'failed') {
         return undefined;
+      }
+
+      let payload: JsonValue | undefined;
+      try {
+        payload = deserializeStoredValue(call.payload);
+      } catch (error) {
+        const versionFailure =
+          error instanceof StoredValueFormatError && error.kind === 'version';
+        const payloadError = versionFailure
+          ? new DurablePayloadVersionError(call.operation)
+          : new DurablePayloadDecodeError(call.operation);
+        await persistCallFailure({
+          id,
+          status: 'failed',
+          attempt: call.attempt,
+          nextAttemptAt: Date.now(),
+          error: payloadError,
+          classification: versionFailure
+            ? 'payload_version_error'
+            : 'payload_decode_error',
+          remediation: payloadError.remediation,
+        });
+        throw payloadError;
       }
 
       const handler = handlers[call.operation] as
@@ -1126,10 +1771,15 @@ export const createDurability = <
       qb.update({
         tableName,
         data: { attempt },
-        where: { conditions: 'id = ?', params: [id] },
+        where: {
+          conditions: "id = ? AND status = 'pending'",
+          params: [id],
+        },
       }).execute();
 
+      let result: unknown;
       let timeout: ReturnType<typeof setTimeout> | undefined;
+      const controller = new AbortController();
       try {
         if (!handler) {
           throw new NonRetryableError(
@@ -1137,12 +1787,11 @@ export const createDurability = <
           );
         }
 
-        const controller = new AbortController();
         const handlerResult = Promise.resolve().then(() =>
           handler({
             id,
             operation: call.operation,
-            payload: deserialize(call.payload),
+            payload,
             attempt,
             signal: controller.signal,
           })
@@ -1157,50 +1806,98 @@ export const createDurability = <
             reject(error);
           }, policy.attemptTimeoutMs);
         });
-        const result = await Promise.race([handlerResult, timeoutResult]);
-
-        qb.update({
-          tableName,
-          data: {
-            status: 'completed',
-            result: serialize(result),
-            last_error: null,
-            last_error_name: null,
-            completed_at: Date.now(),
-          },
-          where: { conditions: 'id = ?', params: [id] },
-        }).execute();
-        return result;
+        result = await Promise.race([handlerResult, timeoutResult]);
       } catch (error) {
+        const timedOut = error instanceof DurableAttemptTimeoutError;
+        const classification: DurableFailureClassification = timedOut
+          ? 'handler_timeout'
+          : 'handler_error';
         const terminal = isNonRetryable(error) || attempt >= policy.maxAttempts;
-        const baseDelay = terminal ? 0 : policy.delay(attempt);
-        if (!Number.isFinite(baseDelay) || baseDelay < 0) {
-          throw new RangeError(
-            `Retry delay for operation "${call.operation}" must be a non-negative finite number`
+        let thrown = error;
+
+        if (terminal) {
+          await persistCallFailure({
+            id,
+            status: 'failed',
+            attempt,
+            nextAttemptAt: Date.now(),
+            error,
+            classification,
+            outcomeMayBeUnknown: timedOut,
+          });
+        } else {
+          const retry = evaluateRetryDelay(
+            'operation',
+            call.operation,
+            attempt,
+            policy.delay
           );
-        }
-        const nextAttemptAt = Date.now() + Math.round(baseDelay);
-        await context.storage.transaction(async (transaction) => {
-          qb.update({
-            tableName,
-            data: {
-              status: terminal ? 'failed' : 'pending',
+          if (retry.error) {
+            thrown = retry.error;
+            await persistCallFailure({
+              id,
+              status: 'failed',
               attempt,
-              next_attempt_at: nextAttemptAt,
-              last_error:
-                error instanceof Error ? error.message : String(error),
-              last_error_name: error instanceof Error ? error.name : 'Error',
-            },
-            where: { conditions: 'id = ?', params: [id] },
-          }).execute();
-          await reconcileAlarm(transaction);
-        });
-        throw error;
+              nextAttemptAt: Date.now(),
+              error: retry.error,
+              classification: 'retry_policy_error',
+              remediation: retry.error.remediation,
+            });
+          } else {
+            await persistCallFailure({
+              id,
+              status: 'pending',
+              attempt,
+              nextAttemptAt: retry.nextAttemptAt,
+              error,
+              classification,
+              outcomeMayBeUnknown: timedOut,
+            });
+          }
+        }
+        throw thrown;
       } finally {
         if (timeout !== undefined) {
           clearTimeout(timeout);
         }
       }
+
+      let serializedResult: string;
+      try {
+        serializedResult = serializeResult(call.operation, attempt, result);
+      } catch {
+        const error = new DurableResultSerializationError(
+          call.operation,
+          attempt
+        );
+        await persistCallFailure({
+          id,
+          status: 'failed',
+          attempt,
+          nextAttemptAt: Date.now(),
+          error,
+          classification: 'result_serialization_error',
+          outcomeMayBeUnknown: true,
+          remediation: error.remediation,
+        });
+        throw error;
+      }
+
+      qb.update({
+        tableName,
+        data: {
+          status: 'completed',
+          result: serializedResult,
+          last_error: null,
+          last_error_name: null,
+          failure_kind: null,
+          outcome_may_be_unknown: 0,
+          failure_remediation: null,
+          completed_at: Date.now(),
+        },
+        where: { conditions: 'id = ?', params: [id] },
+      }).execute();
+      return result;
     })();
 
     active.set(id, execution);
@@ -1221,6 +1918,12 @@ export const createDurability = <
       }
       await context.storage.transaction(reconcileAlarm);
     } else {
+      let payload: string;
+      try {
+        payload = serializeStoredValue(input.payload);
+      } catch {
+        throw new DurablePayloadSerializationError(input.operation);
+      }
       const now = Date.now();
       await context.storage.transaction(async (transaction) => {
         qb.insert({
@@ -1228,7 +1931,7 @@ export const createDurability = <
           data: {
             id: input.id,
             operation: input.operation,
-            payload: serialize(input.payload),
+            payload,
             status: 'pending',
             attempt: 0,
             next_attempt_at: now,
@@ -1239,6 +1942,56 @@ export const createDurability = <
     }
 
     const execution = execute(input.id);
+    void execution.then(() => scheduleNextAlarm()).catch(() => undefined);
+  };
+
+  const replay = async (
+    operation: string,
+    idempotencyKey: string,
+    replayOptions: DurableReplayOptions = {}
+  ): Promise<void> => {
+    const call = getCall(idempotencyKey);
+    if (!call) {
+      throw new DurableReplayError(idempotencyKey, 'not_found');
+    }
+    assertOperation(idempotencyKey, call.operation, operation);
+    if (call.status !== 'failed') {
+      throw new DurableReplayError(idempotencyKey, call.status);
+    }
+    if (
+      call.outcome_may_be_unknown === 1 &&
+      replayOptions.acknowledgeUnknownOutcome !== true
+    ) {
+      throw new DurableReplayRequiresAcknowledgementError(
+        operation,
+        idempotencyKey
+      );
+    }
+
+    await context.storage.transaction(async (transaction) => {
+      qb.update({
+        tableName,
+        data: {
+          status: 'pending',
+          result: null,
+          attempt: 0,
+          next_attempt_at: Date.now(),
+          last_error: null,
+          last_error_name: null,
+          failure_kind: null,
+          outcome_may_be_unknown: 0,
+          failure_remediation: null,
+          completed_at: null,
+        },
+        where: {
+          conditions: "id = ? AND status = 'failed'",
+          params: [idempotencyKey],
+        },
+      }).execute();
+      await reconcileAlarm(transaction);
+    });
+
+    const execution = execute(idempotencyKey);
     void execution.then(() => scheduleNextAlarm()).catch(() => undefined);
   };
 
@@ -1330,6 +2083,10 @@ export const createDurability = <
       run({ ...input, operation });
     durableOperation.getResult = async (idempotencyKey: string) =>
       getResult(operation, idempotencyKey);
+    durableOperation.replay = (
+      idempotencyKey: string,
+      replayOptions?: DurableReplayOptions
+    ) => replay(operation, idempotencyKey, replayOptions);
     durability[operation] = durableOperation;
   }
 
@@ -1349,7 +2106,8 @@ export const createDurability = <
       const method = value[operation];
       if (
         typeof method !== 'function' ||
-        typeof Reflect.get(method, 'getResult') !== 'function'
+        typeof Reflect.get(method, 'getResult') !== 'function' ||
+        typeof Reflect.get(method, 'replay') !== 'function'
       ) {
         return false;
       }

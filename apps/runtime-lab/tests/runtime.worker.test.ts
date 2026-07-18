@@ -15,13 +15,23 @@ type RunResponse = {
   lab: {
     calls: Array<{
       status: 'pending' | 'completed' | 'failed';
+      attempt: number;
       nextAttemptAt: number;
+      failureKind: string | null;
+      outcomeMayBeUnknown: boolean;
     }>;
     alarms: Array<{
+      name: string;
       status: 'pending' | 'failed';
+      attempt: number;
       nextAttemptAt: number;
+      failureKind: string | null;
     }>;
     physicalAlarmAt: number | null;
+  } | null;
+  effects: {
+    attempts: unknown[];
+    commits: unknown[];
   } | null;
 };
 
@@ -97,7 +107,7 @@ describe('runtime lab', () => {
 
     const response = await SELF.fetch('https://lab.test/api/scenarios');
     const definitions = await response.json<Array<{ id: string }>>();
-    expect(definitions).toHaveLength(17);
+    expect(definitions).toHaveLength(20);
   });
 
   it.each([
@@ -106,14 +116,17 @@ describe('runtime lab', () => {
     'downstream-unavailable',
     'after-effect-idempotent',
     'after-effect-unprotected',
+    'invalid-result-after-effect',
     'timeout-then-success',
     'timeout-ignores-abort',
     'non-retryable',
     'retry-exhaustion',
+    'retry-policy-error',
     'duplicate-submission',
     'operation-id-collision',
     'named-alarm-retry',
     'named-alarm-replacement',
+    'named-alarm-policy-error',
     'concurrency-burst',
   ] satisfies ScenarioId[])(
     '%s satisfies its persisted invariants',
@@ -140,6 +153,67 @@ describe('runtime lab', () => {
       expect(['passed', 'warning-demonstrated']).toContain(
         settled.verdict.state
       );
+    }
+  );
+
+  it('keeps an invalid post-effect result terminal across replay checks and eviction', async () => {
+    const run = await start('invalid-result-after-effect');
+    const settled = await settle(run.runId);
+    expect(settled.lab?.calls).toMatchObject([
+      {
+        status: 'failed',
+        attempt: 1,
+        failureKind: 'result_serialization_error',
+        outcomeMayBeUnknown: true,
+      },
+    ]);
+    expect(settled.effects?.attempts).toHaveLength(1);
+    expect(settled.effects?.commits).toHaveLength(1);
+
+    const stub = env.LAB.getByName(run.runId);
+    await expect(stub.replayInvalidResult(run.runId, false)).resolves.toContain(
+      'DurableReplayRequiresAcknowledgementError'
+    );
+    await evictDurableObject(stub);
+
+    const recovered = env.LAB.getByName(run.runId);
+    expect(await runDurableObjectAlarm(recovered)).toBe(false);
+    const afterEviction = await read(run.runId);
+    expect(afterEviction?.lab?.calls[0]).toMatchObject({
+      status: 'failed',
+      attempt: 1,
+      failureKind: 'result_serialization_error',
+    });
+    expect(afterEviction?.effects?.attempts).toHaveLength(1);
+    expect(afterEviction?.effects?.commits).toHaveLength(1);
+  });
+
+  it.each([
+    'retry-policy-error',
+    'named-alarm-policy-error',
+  ] satisfies ScenarioId[])(
+    '%s remains terminal and unarmed after eviction',
+    async (scenario) => {
+      const run = await start(scenario);
+      const settled = await settle(run.runId);
+      expect(settled.lab?.physicalAlarmAt).toBeNull();
+
+      const stub = env.LAB.getByName(run.runId);
+      await evictDurableObject(stub);
+      const recovered = env.LAB.getByName(run.runId);
+      expect(await runDurableObjectAlarm(recovered)).toBe(false);
+
+      const afterEviction = await read(run.runId);
+      expect(afterEviction?.lab?.physicalAlarmAt).toBeNull();
+      const terminalState =
+        scenario === 'retry-policy-error'
+          ? afterEviction?.lab?.calls[0]
+          : afterEviction?.lab?.alarms[0];
+      expect(terminalState).toMatchObject({
+        status: 'failed',
+        attempt: 1,
+        failureKind: 'retry_policy_error',
+      });
     }
   );
 

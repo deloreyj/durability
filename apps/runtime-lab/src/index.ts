@@ -75,6 +75,9 @@ const startRun = async (
     case 'named-alarm-replacement':
       await lab.startNamedAlarm(runId, true);
       return;
+    case 'named-alarm-policy':
+      await lab.startNamedAlarmPolicy(runId);
+      return;
     case 'burst':
       await lab.startBurst(runId);
       return;
