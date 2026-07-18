@@ -4,6 +4,7 @@ import {
   NonRetryableError,
   type DurableAlarmInfo,
   type DurableCall,
+  type JsonValue,
 } from 'durability';
 import type {
   AlarmState,
@@ -50,6 +51,9 @@ type RawCallRow = {
   next_attempt_at: number;
   last_error: string | null;
   last_error_name: string | null;
+  failure_kind: string | null;
+  outcome_may_be_unknown: number;
+  failure_remediation: string | null;
 };
 
 type RawAlarmRow = {
@@ -61,6 +65,9 @@ type RawAlarmRow = {
   attempt: number;
   last_error: string | null;
   last_error_name: string | null;
+  failure_kind: string | null;
+  outcome_may_be_unknown: number;
+  failure_remediation: string | null;
 };
 
 type RawEventRow = {
@@ -276,6 +283,14 @@ export class DurabilityLab extends DurableObject<Env> {
     this.ctx,
     {
       run: (call: DurableCall<OperationPayload>) => this.executeOperation(call),
+      invalidResult: async (
+        call: DurableCall<OperationPayload>
+      ): Promise<JsonValue> => {
+        await this.executeOperation(call);
+        return 1n as unknown as JsonValue;
+      },
+      policyRun: (call: DurableCall<OperationPayload>) =>
+        this.executeOperation(call),
       timeoutRun: (call: DurableCall<OperationPayload>) =>
         this.executeOperation(call),
       alternate: async (call: DurableCall<OperationPayload>) => ({
@@ -291,6 +306,14 @@ export class DurabilityLab extends DurableObject<Env> {
         maxAttempts: 5,
       },
       methods: {
+        policyRun: {
+          retries: {
+            delay: () => {
+              throw new Error('Injected operation retry policy failure');
+            },
+            maxAttempts: 5,
+          },
+        },
         timeoutRun: {
           attemptTimeoutMs: 100,
           retries: {
@@ -301,6 +324,7 @@ export class DurabilityLab extends DurableObject<Env> {
       },
       alarms: {
         probe: (info) => this.executeNamedAlarm(info),
+        policyProbe: (info) => this.executeNamedAlarm(info),
       },
       alarmMethods: {
         probe: {
@@ -310,6 +334,13 @@ export class DurabilityLab extends DurableObject<Env> {
             maxAttempts: 3,
           },
           retryTimeouts: true,
+        },
+        policyProbe: {
+          attemptTimeoutMs: 250,
+          retries: {
+            delay: () => Number.NaN,
+            maxAttempts: 3,
+          },
         },
       },
     }
@@ -478,6 +509,10 @@ export class DurabilityLab extends DurableObject<Env> {
           throw new NonRetryableError('Injected permanent rejection');
         case 'retry-exhaustion':
           throw new Error(`Injected persistent failure ${call.attempt}/5`);
+        case 'retry-policy-error':
+          throw new Error(
+            'Injected retryable failure before policy evaluation'
+          );
         case 'concurrency-burst':
           await scheduler.wait(35);
           if (call.attempt === 1) {
@@ -485,10 +520,12 @@ export class DurabilityLab extends DurableObject<Env> {
           }
           break;
         case 'happy-path':
+        case 'invalid-result-after-effect':
         case 'duplicate-submission':
         case 'operation-id-collision':
         case 'named-alarm-retry':
         case 'named-alarm-replacement':
+        case 'named-alarm-policy-error':
           break;
       }
 
@@ -514,7 +551,10 @@ export class DurabilityLab extends DurableObject<Env> {
   private async executeNamedAlarm(info: DurableAlarmInfo): Promise<void> {
     const config = this.getMeta<{
       runId: string;
-      scenario: 'named-alarm-retry' | 'named-alarm-replacement';
+      scenario:
+        | 'named-alarm-retry'
+        | 'named-alarm-replacement'
+        | 'named-alarm-policy-error';
     }>('namedAlarm');
     if (!config) {
       throw new NonRetryableError('Missing named alarm scenario metadata');
@@ -524,6 +564,9 @@ export class DurabilityLab extends DurableObject<Env> {
       generationKey: info.idempotencyKey,
       scheduledTime: info.scheduledTime,
     });
+    if (config.scenario === 'named-alarm-policy-error') {
+      throw new Error('Injected named alarm failure before policy evaluation');
+    }
     const ledger = this.env.EFFECTS.getByName(config.runId);
     await ledger.apply({
       runId: config.runId,
@@ -555,6 +598,14 @@ export class DurabilityLab extends DurableObject<Env> {
       scenario === 'timeout-ignores-abort'
     ) {
       await this.durability.timeoutRun({ id: runId, payload });
+      return;
+    }
+    if (scenario === 'invalid-result-after-effect') {
+      await this.durability.invalidResult({ id: runId, payload });
+      return;
+    }
+    if (scenario === 'retry-policy-error') {
+      await this.durability.policyRun({ id: runId, payload });
       return;
     }
     await this.durability.run({ id: runId, payload });
@@ -605,6 +656,29 @@ export class DurabilityLab extends DurableObject<Env> {
     await this.durability.alarm.probe(Date.now() + 100);
   }
 
+  async startNamedAlarmPolicy(runId: string): Promise<void> {
+    const scenario = 'named-alarm-policy-error' satisfies ScenarioId;
+    this.initializeRun(runId, scenario);
+    this.setMeta('namedAlarm', { runId, scenario });
+    await this.durability.alarm.policyProbe(Date.now() + 100);
+  }
+
+  async replayInvalidResult(
+    runId: string,
+    acknowledgeUnknownOutcome: boolean
+  ): Promise<string | null> {
+    try {
+      await this.durability.invalidResult.replay(runId, {
+        acknowledgeUnknownOutcome,
+      });
+      return null;
+    } catch (error) {
+      const label = errorLabel(error);
+      this.record('manual_replay_rejected', runId, null, { error: label });
+      return label;
+    }
+  }
+
   async startBurst(runId: string): Promise<void> {
     const scenario = 'concurrency-burst' satisfies ScenarioId;
     this.initializeRun(runId, scenario);
@@ -633,7 +707,8 @@ export class DurabilityLab extends DurableObject<Env> {
     const calls = this.ctx.storage.sql
       .exec<RawCallRow>(
         `SELECT id, operation, status, attempt, next_attempt_at,
-                last_error, last_error_name
+                last_error, last_error_name, failure_kind,
+                outcome_may_be_unknown, failure_remediation
          FROM durability_calls
          ORDER BY id`
       )
@@ -647,12 +722,16 @@ export class DurabilityLab extends DurableObject<Env> {
           nextAttemptAt: row.next_attempt_at,
           lastError: row.last_error,
           lastErrorName: row.last_error_name,
+          failureKind: row.failure_kind,
+          outcomeMayBeUnknown: row.outcome_may_be_unknown === 1,
+          failureRemediation: row.failure_remediation,
         })
       );
     const alarms = this.ctx.storage.sql
       .exec<RawAlarmRow>(
         `SELECT name, generation_id, status, scheduled_at, next_attempt_at,
-                attempt, last_error, last_error_name
+                attempt, last_error, last_error_name, failure_kind,
+                outcome_may_be_unknown, failure_remediation
          FROM durability_alarms
          ORDER BY name`
       )
@@ -667,6 +746,9 @@ export class DurabilityLab extends DurableObject<Env> {
           attempt: row.attempt,
           lastError: row.last_error,
           lastErrorName: row.last_error_name,
+          failureKind: row.failure_kind,
+          outcomeMayBeUnknown: row.outcome_may_be_unknown === 1,
+          failureRemediation: row.failure_remediation,
         })
       );
     const events = this.ctx.storage.sql

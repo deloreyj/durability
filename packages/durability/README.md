@@ -115,7 +115,41 @@ migrateDurability(this.ctx, 'durability_0001_create_calls');
 migrateDurability(this.ctx, null); // roll back every durability migration
 ```
 
-Passing a migration name moves the schema to that exact version, applying or reverting migrations as needed. Payloads and results must be JSON-serializable.
+Passing a migration name moves the schema to that exact version, applying or reverting migrations as needed. Stored payload and result envelopes carry an internal format version. The failure-taxonomy migration versions envelopes written by earlier releases; a corrupt or unsupported payload becomes terminal before user code starts and does not consume a handler attempt.
+
+## Result domain and custom codecs
+
+Without a codec, an operation handler may return `JsonValue`, `undefined`, or `void`. `JsonValue` is exported by the package and contains JSON primitives, dense arrays, and plain string-keyed objects. Numbers must be finite. BigInt, functions, cyclic data, class instances, sparse arrays, accessors, and nested `undefined` are rejected at runtime. `undefined` is supported as the complete handler result.
+
+`createDurability` preserves result inference and requires a per-method codec at compile time when a handler's declared result is not JSON-compatible:
+
+```ts
+const handlers = {
+  completedAt: async () => new Date(),
+};
+
+const durability = createDurability(this.ctx, handlers, {
+  methods: {
+    completedAt: {
+      resultCodec: {
+        serialize: (value) => value.toISOString(),
+        deserialize: (value) => {
+          if (typeof value !== 'string') {
+            throw new TypeError('Expected an ISO timestamp');
+          }
+          return new Date(value);
+        },
+      },
+    },
+  },
+});
+```
+
+A codec must be deterministic and side-effect free. Its `serialize` output is checked against the same JSON domain. If result validation, serialization, or the codec fails after the handler resolves, durability records `result_serialization_error`, marks `outcomeMayBeUnknown: true`, and never retries the handler automatically. The raw result and codec error are not included in persisted error state.
+
+### Migration from unrestricted result types
+
+Earlier declarations accepted any handler return type even though unsupported values failed at runtime. Code returning a custom type must now either return a JSON representation directly or configure `resultCodec` as above. `getResult()` continues to infer the original custom result type when a codec is present.
 
 ## Reading results
 
@@ -131,7 +165,13 @@ switch (result.status) {
     console.log(result.attempt, result.nextAttemptAt, result.lastError);
     break;
   case 'failed':
-    console.error(result.error.name, result.error.message);
+    console.error(
+      result.error.classification,
+      result.error.name,
+      result.error.message,
+      result.error.outcomeMayBeUnknown,
+      result.error.remediation
+    );
     break;
   case 'completed':
     console.log(result.result);
@@ -140,6 +180,16 @@ switch (result.status) {
 ```
 
 The completed result type is inferred from the operation handler. Looking up a key belonging to another operation throws `DuplicateDurableCallError` rather than returning a result with the wrong type.
+
+A terminal operation can be replayed explicitly. Result-serialization failures and timeouts can leave the external outcome unknown, so replay is rejected until the caller acknowledges that risk. Reconcile the external system or ensure it deduplicates the call ID before acknowledging:
+
+```ts
+await durability.resizeImage.replay('resize:image-1', {
+  acknowledgeUnknownOutcome: true,
+});
+```
+
+Replay resets the operation's retry budget. Setting the acknowledgement does not make an external effect safe by itself.
 
 ## Retries, timeouts, and terminal failures
 
@@ -177,6 +227,21 @@ const handlers = {
 
 A timed-out attempt aborts its signal and follows the normal retry policy. Abort-aware APIs stop promptly; arbitrary handler code cannot be forcibly terminated.
 
+A retry delay callback is evaluated only after a retryable handler failure. If it throws or returns `NaN`, a negative number, or infinity, durability records a terminal `DurableRetryPolicyError` with classification `retry_policy_error` and removes the due physical alarm. The faulty callback is not invoked again. Named alarms use the same policy-error path.
+
+Persisted failures expose one of these classifications:
+
+| Classification               | Meaning and scheduling behavior                                                                 |
+| ---------------------------- | ----------------------------------------------------------------------------------------------- |
+| `handler_error`              | User handler failed; retry policy applies unless the error is non-retryable or attempts expire. |
+| `handler_timeout`            | Attempt deadline expired; the external outcome may be unknown.                                  |
+| `payload_decode_error`       | Stored payload is corrupt; handler was not entered and its attempt budget was not consumed.     |
+| `payload_version_error`      | Stored payload version is missing or unsupported; handler was not entered.                      |
+| `result_serialization_error` | Handler resolved but its result could not be stored; terminal with an unknown external outcome. |
+| `retry_policy_error`         | Retry delay callback failed or returned an invalid delay; terminal without a hot loop.          |
+
+Storage and platform failures are intentionally not converted into one of these deterministic user/configuration failures. They propagate through the platform delivery path and leave recoverable state whenever the failed write did not commit.
+
 Throw `NonRetryableError` to move a call directly to `failed` without another attempt:
 
 ```ts
@@ -189,7 +254,7 @@ Errors created by `NonRetryableError` from `cloudflare:workflows` are also recog
 
 ## Delivery semantics
 
-Calls are delivered at least once and deduplicated by ID after completion. Arbitrary external side effects cannot be made strictly exactly-once: a process can stop after the side effect succeeds but before its completion record commits. Pass the call ID to external services as an idempotency key to obtain effectively-once behavior.
+Calls are delivered at least once and deduplicated by ID after completion. Arbitrary external side effects cannot be made strictly exactly-once: a process can stop after the side effect succeeds but before its completion record commits. Pass the call ID to external services as an idempotency key to obtain effectively-once behavior. A terminal result-serialization failure is a related uncertainty boundary: the handler is not automatically repeated, and operators must reconcile its external effect before explicitly replaying it.
 
 Completion records are retained indefinitely so IDs remain deduplicated. The helper owns the Durable Object's alarm; compose unrelated scheduled work through the same alarm handler instead of independently replacing its alarm.
 

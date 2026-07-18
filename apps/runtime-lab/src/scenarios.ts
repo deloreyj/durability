@@ -4,6 +4,7 @@ export const scenarioIds = [
   'downstream-unavailable',
   'after-effect-idempotent',
   'after-effect-unprotected',
+  'invalid-result-after-effect',
   'crash-before-effect',
   'crash-after-effect-idempotent',
   'crash-after-effect-unprotected',
@@ -11,10 +12,12 @@ export const scenarioIds = [
   'timeout-ignores-abort',
   'non-retryable',
   'retry-exhaustion',
+  'retry-policy-error',
   'duplicate-submission',
   'operation-id-collision',
   'named-alarm-retry',
   'named-alarm-replacement',
+  'named-alarm-policy-error',
   'concurrency-burst',
 ] as const;
 
@@ -35,6 +38,7 @@ export type StartKind =
   | 'collision'
   | 'named-alarm'
   | 'named-alarm-replacement'
+  | 'named-alarm-policy'
   | 'burst';
 
 export type ScenarioDefinition = {
@@ -109,6 +113,19 @@ export const scenarios: Record<ScenarioId, ScenarioDefinition> = {
       '3 delivery attempts; 3 committed effects (intentional warning)',
     settleMs: 0,
     riskDemonstration: true,
+  },
+  'invalid-result-after-effect': {
+    id: 'invalid-result-after-effect',
+    title: 'Invalid result after an effect',
+    group: 'delivery boundary',
+    summary:
+      'Commit an external effect, then return a BigInt outside the persisted result domain.',
+    proves:
+      'Result serialization is a distinct terminal phase and never blindly reruns the handler.',
+    startKind: 'operation',
+    expectedOutcome:
+      'one effect; one attempt; terminal unknown-outcome serialization failure',
+    settleMs: 0,
   },
   'crash-before-effect': {
     id: 'crash-before-effect',
@@ -192,6 +209,19 @@ export const scenarios: Record<ScenarioId, ScenarioDefinition> = {
     expectedOutcome: 'failed after 5 attempts; no effect',
     settleMs: 0,
   },
+  'retry-policy-error': {
+    id: 'retry-policy-error',
+    title: 'Operation retry policy error',
+    group: 'retry policy',
+    summary:
+      'Throw from the retry-delay callback after a retryable handler failure.',
+    proves:
+      'Invalid operation policy becomes terminal without leaving an immediately due hot loop.',
+    startKind: 'operation',
+    expectedOutcome:
+      'one attempt; terminal retry_policy_error; no physical alarm',
+    settleMs: 0,
+  },
   'duplicate-submission': {
     id: 'duplicate-submission',
     title: 'Duplicate concurrent submissions',
@@ -238,6 +268,19 @@ export const scenarios: Record<ScenarioId, ScenarioDefinition> = {
     expectedOutcome: 'one alarm attempt for the replacement occurrence',
     settleMs: 0,
   },
+  'named-alarm-policy-error': {
+    id: 'named-alarm-policy-error',
+    title: 'Named alarm retry policy error',
+    group: 'alarm semantics',
+    summary:
+      'Return NaN from a named alarm retry-delay callback after its handler fails.',
+    proves:
+      'Named alarms use the same terminal policy-error path without rearming the physical alarm.',
+    startKind: 'named-alarm-policy',
+    expectedOutcome:
+      'one alarm attempt; terminal retry_policy_error; no physical alarm',
+    settleMs: 0,
+  },
   'concurrency-burst': {
     id: 'concurrency-burst',
     title: 'Concurrent retry burst',
@@ -264,6 +307,9 @@ export type CallState = {
   nextAttemptAt: number;
   lastError: string | null;
   lastErrorName: string | null;
+  failureKind: string | null;
+  outcomeMayBeUnknown: boolean;
+  failureRemediation: string | null;
 };
 
 export type AlarmState = {
@@ -275,6 +321,9 @@ export type AlarmState = {
   attempt: number;
   lastError: string | null;
   lastErrorName: string | null;
+  failureKind: string | null;
+  outcomeMayBeUnknown: boolean;
+  failureRemediation: string | null;
 };
 
 export type LabEvent = {
@@ -430,6 +479,45 @@ export const evaluateRun = (
         ),
       ];
       break;
+    case 'invalid-result-after-effect':
+      checks = [
+        check(
+          'serialization failure is terminal',
+          primary?.status === 'failed',
+          primary?.status ?? 'missing'
+        ),
+        check(
+          'handler ran once',
+          primary?.attempt === 1,
+          String(primary?.attempt ?? 0)
+        ),
+        check(
+          'distinct failure classification',
+          primary?.failureKind === 'result_serialization_error',
+          primary?.failureKind ?? 'missing'
+        ),
+        check(
+          'external outcome marked unknown',
+          primary?.outcomeMayBeUnknown === true,
+          String(primary?.outcomeMayBeUnknown ?? false)
+        ),
+        check(
+          'one downstream delivery',
+          effects.attempts.length === 1,
+          String(effects.attempts.length)
+        ),
+        check(
+          'one committed effect',
+          effects.commits.length === 1,
+          String(effects.commits.length)
+        ),
+        check(
+          'physical alarm cleared',
+          lab.physicalAlarmAt === null,
+          String(lab.physicalAlarmAt)
+        ),
+      ];
+      break;
     case 'crash-before-effect':
       checks = [
         check(
@@ -575,6 +663,35 @@ export const evaluateRun = (
         ),
       ];
       break;
+    case 'retry-policy-error':
+      checks = [
+        check(
+          'policy failure is terminal',
+          primary?.status === 'failed',
+          primary?.status ?? 'missing'
+        ),
+        check(
+          'handler ran once',
+          primary?.attempt === 1,
+          String(primary?.attempt ?? 0)
+        ),
+        check(
+          'distinct failure classification',
+          primary?.failureKind === 'retry_policy_error',
+          primary?.failureKind ?? 'missing'
+        ),
+        check(
+          'retry policy error recorded',
+          primary?.lastErrorName === 'DurableRetryPolicyError',
+          primary?.lastErrorName ?? 'missing'
+        ),
+        check(
+          'physical alarm cleared',
+          lab.physicalAlarmAt === null,
+          String(lab.physicalAlarmAt)
+        ),
+      ];
+      break;
     case 'duplicate-submission':
       checks = [
         check(
@@ -660,6 +777,39 @@ export const evaluateRun = (
         ),
       ];
       break;
+    case 'named-alarm-policy-error': {
+      const policyAlarm = lab.alarms.find(
+        (alarm) => alarm.name === 'policyProbe'
+      );
+      checks = [
+        check(
+          'named alarm policy failure is terminal',
+          policyAlarm?.status === 'failed',
+          policyAlarm?.status ?? 'missing'
+        ),
+        check(
+          'named alarm ran once',
+          policyAlarm?.attempt === 1,
+          String(policyAlarm?.attempt ?? 0)
+        ),
+        check(
+          'distinct failure classification',
+          policyAlarm?.failureKind === 'retry_policy_error',
+          policyAlarm?.failureKind ?? 'missing'
+        ),
+        check(
+          'retry policy error recorded',
+          policyAlarm?.lastErrorName === 'DurableRetryPolicyError',
+          policyAlarm?.lastErrorName ?? 'missing'
+        ),
+        check(
+          'physical alarm cleared',
+          lab.physicalAlarmAt === null,
+          String(lab.physicalAlarmAt)
+        ),
+      ];
+      break;
+    }
     case 'concurrency-burst':
       checks = [
         check(
@@ -685,7 +835,9 @@ export const evaluateRun = (
   const terminalFailure =
     lab.calls.some((call) => call.status === 'failed') &&
     lab.scenario !== 'non-retryable' &&
-    lab.scenario !== 'retry-exhaustion';
+    lab.scenario !== 'retry-exhaustion' &&
+    lab.scenario !== 'invalid-result-after-effect' &&
+    lab.scenario !== 'retry-policy-error';
   const state = complete
     ? definition.riskDemonstration
       ? 'warning-demonstrated'

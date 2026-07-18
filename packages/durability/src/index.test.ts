@@ -3,19 +3,23 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   createDurability,
   DuplicateDurableCallError,
+  DurableReplayRequiresAcknowledgementError,
   migrateDurability,
   NonRetryableError as DurabilityNonRetryableError,
   type DurableCall,
+  type JsonValue,
 } from './index';
 import { exponential, jitter } from './utils';
 
 class NodeSqlStorage {
   private readonly database = new DatabaseSync(':memory:');
+  beforeExec: ((query: string) => void) | undefined;
 
   exec<T extends Record<string, SqlStorageValue>>(
     query: string,
     ...bindings: SqlStorageValue[]
   ): SqlStorageCursor<T> {
+    this.beforeExec?.(query);
     const statements = query.split(';').filter((statement) => statement.trim());
     if (bindings.length === 0 && statements.length > 1) {
       this.database.exec(query);
@@ -40,7 +44,8 @@ class NodeSqlStorage {
 }
 
 class FakeStorage {
-  readonly sql = new NodeSqlStorage() as unknown as SqlStorage;
+  readonly nodeSql = new NodeSqlStorage();
+  readonly sql = this.nodeSql as unknown as SqlStorage;
   alarmAt: number | null = null;
   alarmSetupBarrier?: Promise<void>;
   private transactionTail = Promise.resolve();
@@ -91,12 +96,14 @@ describe('migrateDurability', () => {
         'durability_0001_create_calls',
         'durability_0002_pending_index',
         'durability_0003_create_alarms',
+        'durability_0004_failure_taxonomy',
       ],
       rolledBack: [],
     });
     expect(migrateDurability(context, 'durability_0001_create_calls')).toEqual({
       applied: [],
       rolledBack: [
+        'durability_0004_failure_taxonomy',
         'durability_0003_create_alarms',
         'durability_0002_pending_index',
       ],
@@ -110,9 +117,60 @@ describe('migrateDurability', () => {
         'durability_0001_create_calls',
         'durability_0002_pending_index',
         'durability_0003_create_alarms',
+        'durability_0004_failure_taxonomy',
       ],
       rolledBack: [],
     });
+  });
+
+  it('versions legacy payload and result envelopes during migration', async () => {
+    const storage = new FakeStorage();
+    const context = contextFor(storage);
+    migrateDurability(context, 'durability_0003_create_alarms');
+    storage.sql.exec(
+      `INSERT INTO durability_calls
+        (id, operation, payload, status, result, attempt, next_attempt_at)
+       VALUES
+        ('legacy:completed', 'work', ?, 'completed', ?, 1, 0),
+        ('legacy:pending', 'work', ?, 'pending', NULL, 0, 0)`,
+      JSON.stringify({ kind: 'value', value: null }),
+      JSON.stringify({ kind: 'value', value: 'legacy result' }),
+      JSON.stringify({ kind: 'value', value: { message: 'legacy payload' } })
+    );
+    storage.sql.exec(
+      `INSERT INTO durability_calls
+        (id, operation, payload, status, attempt, next_attempt_at)
+       VALUES ('legacy:corrupt', 'work', 'not-json', 'pending', 0, 0)`
+    );
+
+    expect(migrateDurability(context)).toEqual({
+      applied: ['durability_0004_failure_taxonomy'],
+      rolledBack: [],
+    });
+    const handler = vi.fn(
+      async ({ payload }: DurableCall<{ message: string }>) => payload.message
+    );
+    const durability = createDurability(context, { work: handler });
+
+    await expect(
+      durability.work.getResult('legacy:completed')
+    ).resolves.toEqual({ status: 'completed', result: 'legacy result' });
+    await durability.alarm();
+    expect(handler).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: { message: 'legacy payload' } })
+    );
+    await expect(durability.work.getResult('legacy:pending')).resolves.toEqual({
+      status: 'completed',
+      result: 'legacy payload',
+    });
+    await expect(
+      durability.work.getResult('legacy:corrupt')
+    ).resolves.toMatchObject({
+      status: 'failed',
+      attempt: 0,
+      error: { classification: 'payload_decode_error' },
+    });
+    expect(handler).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -166,6 +224,210 @@ describe('createDurability', () => {
     ).resolves.toBeUndefined();
 
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['BigInt', () => 1n],
+    [
+      'cyclic data',
+      () => {
+        const value: Record<string, unknown> = {
+          marker: 'secret-result',
+        };
+        value['self'] = value;
+        return value;
+      },
+    ],
+    ['function', () => function secretResult() {}],
+    [
+      'class instance',
+      () =>
+        new (class UnsupportedResult {
+          readonly marker = 'secret-result';
+        })(),
+    ],
+  ])(
+    'makes a %s result terminal without repeating the handler effect',
+    async (_label, makeResult) => {
+      const storage = new FakeStorage();
+      let effects = 0;
+      const handler = vi.fn(async (): Promise<JsonValue> => {
+        effects += 1;
+        return makeResult() as unknown as JsonValue;
+      });
+      const durability = createDurability(contextFor(storage), {
+        work: handler,
+      });
+
+      await durability.work({ id: 'invalid-result:1', payload: null });
+      await vi.waitFor(async () => {
+        await expect(
+          durability.work.getResult('invalid-result:1')
+        ).resolves.toMatchObject({
+          status: 'failed',
+          attempt: 1,
+          error: {
+            classification: 'result_serialization_error',
+            name: 'DurableResultSerializationError',
+            outcomeMayBeUnknown: true,
+          },
+        });
+      });
+
+      const state = await durability.work.getResult('invalid-result:1');
+      expect(state.status).toBe('failed');
+      if (state.status !== 'failed') {
+        throw new Error('Expected a terminal serialization failure');
+      }
+      expect(state.error.message).not.toContain('secret-result');
+      expect(state.error.remediation).toContain('acknowledgeUnknownOutcome');
+      await vi.waitFor(() => expect(storage.alarmAt).toBeNull());
+      await durability.alarm();
+      await durability.alarm();
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(effects).toBe(1);
+    }
+  );
+
+  it('persists and reads a supported undefined result', async () => {
+    const storage = new FakeStorage();
+    const handler = vi.fn(async () => undefined);
+    const durability = createDurability(contextFor(storage), { work: handler });
+
+    await durability.work({ id: 'undefined:1', payload: null });
+
+    await vi.waitFor(async () => {
+      await expect(durability.work.getResult('undefined:1')).resolves.toEqual({
+        status: 'completed',
+        result: undefined,
+      });
+    });
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('round-trips a custom result through a typed per-method codec', async () => {
+    const storage = new FakeStorage();
+    const completedAt = new Date('2026-01-01T00:00:00Z');
+    const durability = createDurability(
+      contextFor(storage),
+      { completedAt: async () => completedAt },
+      {
+        methods: {
+          completedAt: {
+            resultCodec: {
+              serialize: (value) => value.toISOString(),
+              deserialize: (value) => {
+                if (typeof value !== 'string') {
+                  throw new TypeError('Expected an ISO timestamp');
+                }
+                return new Date(value);
+              },
+            },
+          },
+        },
+      }
+    );
+
+    await durability.completedAt({ id: 'date:1', payload: null });
+    await vi.waitFor(async () => {
+      const state = await durability.completedAt.getResult('date:1');
+      expect(state).toMatchObject({ status: 'completed' });
+      if (state.status !== 'completed') {
+        throw new Error('Expected a completed custom result');
+      }
+      expectTypeOf(state.result).toEqualTypeOf<Date>();
+      expect(state.result).toEqual(completedAt);
+    });
+
+    const invalidTypeExamples = () => {
+      // @ts-expect-error non-JSON results require a per-method result codec
+      createDurability(contextFor(new FakeStorage()), {
+        unsupported: async () => new Date(),
+      });
+      // @ts-expect-error function results require a per-method result codec
+      createDurability(contextFor(new FakeStorage()), {
+        unsupported: async () => () => 'not JSON',
+      });
+    };
+    expectTypeOf(invalidTypeExamples).toBeFunction();
+  });
+
+  it('makes invalid custom-codec output terminal without rerunning', async () => {
+    const storage = new FakeStorage();
+    const effect = vi.fn();
+    const durability = createDurability(
+      contextFor(storage),
+      {
+        custom: async () => {
+          effect();
+          return new Date('2026-01-01T00:00:00Z');
+        },
+      },
+      {
+        methods: {
+          custom: {
+            resultCodec: {
+              serialize: () => 1n as unknown as JsonValue,
+              deserialize: () => new Date(0),
+            },
+          },
+        },
+      }
+    );
+
+    await durability.custom({ id: 'codec:1', payload: null });
+    await vi.waitFor(async () => {
+      await expect(
+        durability.custom.getResult('codec:1')
+      ).resolves.toMatchObject({
+        status: 'failed',
+        error: {
+          classification: 'result_serialization_error',
+          name: 'DurableResultSerializationError',
+        },
+      });
+    });
+    await durability.alarm();
+    expect(effect).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires acknowledgement before replaying an unknown outcome', async () => {
+    const storage = new FakeStorage();
+    let returnValidResult = false;
+    const effect = vi.fn();
+    const handler = vi.fn(async (): Promise<JsonValue> => {
+      effect();
+      return returnValidResult ? 'reconciled' : (1n as unknown as JsonValue);
+    });
+    const durability = createDurability(contextFor(storage), { work: handler });
+
+    await durability.work({ id: 'replay:1', payload: null });
+    await vi.waitFor(async () => {
+      await expect(
+        durability.work.getResult('replay:1')
+      ).resolves.toMatchObject({
+        status: 'failed',
+        error: { outcomeMayBeUnknown: true },
+      });
+    });
+
+    await expect(durability.work.replay('replay:1')).rejects.toBeInstanceOf(
+      DurableReplayRequiresAcknowledgementError
+    );
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    returnValidResult = true;
+    await durability.work.replay('replay:1', {
+      acknowledgeUnknownOutcome: true,
+    });
+    await vi.waitFor(async () => {
+      await expect(durability.work.getResult('replay:1')).resolves.toEqual({
+        status: 'completed',
+        result: 'reconciled',
+      });
+    });
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(effect).toHaveBeenCalledTimes(2);
   });
 
   it('retains failed calls and retries them from an alarm', async () => {
@@ -261,6 +523,117 @@ describe('createDurability', () => {
     );
   });
 
+  it.each([
+    [
+      'corrupt JSON',
+      'not-json:secret-payload',
+      'payload_decode_error',
+      'DurablePayloadDecodeError',
+    ],
+    [
+      'a missing version',
+      JSON.stringify({ kind: 'value', value: 'secret-payload' }),
+      'payload_version_error',
+      'DurablePayloadVersionError',
+    ],
+    [
+      'an unknown version',
+      JSON.stringify({
+        version: 99,
+        kind: 'value',
+        value: 'secret-payload',
+      }),
+      'payload_version_error',
+      'DurablePayloadVersionError',
+    ],
+  ] as const)(
+    'blocks a stored payload with %s before handler entry',
+    async (_label, payload, classification, errorName) => {
+      const storage = new FakeStorage();
+      const handler = vi.fn(async () => undefined);
+      const durability = createDurability(contextFor(storage), {
+        work: handler,
+      });
+      storage.sql.exec(
+        `INSERT INTO durability_calls
+          (id, operation, payload, status, attempt, next_attempt_at)
+         VALUES ('payload:1', 'work', ?, 'pending', 0, 0)`,
+        payload
+      );
+
+      await durability.alarm();
+
+      const state = await durability.work.getResult('payload:1');
+      expect(state).toMatchObject({
+        status: 'failed',
+        attempt: 0,
+        error: {
+          classification,
+          name: errorName,
+          outcomeMayBeUnknown: false,
+        },
+      });
+      if (state.status !== 'failed') {
+        throw new Error('Expected an invalid stored payload to be terminal');
+      }
+      expect(state.error.message).not.toContain('secret-payload');
+      expect(handler).not.toHaveBeenCalled();
+      expect(storage.alarmAt).toBeNull();
+      await durability.alarm();
+      expect(handler).not.toHaveBeenCalled();
+    }
+  );
+
+  it('leaves a recoverable pending row when completion persistence fails', async () => {
+    const storage = new FakeStorage();
+    const handler = vi.fn(async () => {
+      if (handler.mock.calls.length === 1) {
+        storage.nodeSql.beforeExec = (query) => {
+          if (query.includes('result =')) {
+            storage.nodeSql.beforeExec = undefined;
+            throw new Error('injected SQLite write failure');
+          }
+        };
+      }
+      return 'done';
+    });
+    const durability = createDurability(contextFor(storage), { work: handler });
+
+    await durability.work({ id: 'storage:1', payload: null });
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => {
+      const rows = storage.sql
+        .exec<{
+          attempt: number;
+          failure_kind: string | null;
+          last_error: string | null;
+          status: string;
+        }>(
+          `SELECT status, attempt, failure_kind, last_error
+           FROM durability_calls WHERE id = 'storage:1'`
+        )
+        .toArray();
+      expect(rows).toEqual([
+        {
+          status: 'pending',
+          attempt: 1,
+          failure_kind: null,
+          last_error: null,
+        },
+      ]);
+    });
+
+    const recovered = createDurability(contextFor(storage), { work: handler });
+    storage.alarmAt = null;
+    await recovered.alarm();
+
+    expect(handler).toHaveBeenCalledTimes(2);
+    await expect(recovered.work.getResult('storage:1')).resolves.toEqual({
+      status: 'completed',
+      result: 'done',
+    });
+  });
+
   it('bounds alarm batches and concurrency', async () => {
     const storage = new FakeStorage();
     let active = 0;
@@ -283,7 +656,7 @@ describe('createDurability', () => {
           (id, operation, payload, status, attempt, next_attempt_at)
           VALUES (?, 'work', ?, 'pending', 0, 0)`,
         `alarm:${index}`,
-        JSON.stringify({ kind: 'value', value: null })
+        JSON.stringify({ version: 1, kind: 'value', value: null })
       );
     }
 
@@ -402,10 +775,65 @@ describe('createDurability', () => {
       ).resolves.toEqual({
         status: 'failed',
         attempt: 1,
-        error: { name: 'Error', message: 'terminal' },
+        error: {
+          classification: 'handler_error',
+          name: 'Error',
+          message: 'terminal',
+          outcomeMayBeUnknown: false,
+          remediation: null,
+        },
       });
     });
   });
+
+  it.each([
+    [
+      'throws',
+      () => {
+        throw new Error('secret policy callback failure');
+      },
+    ],
+    ['returns NaN', () => Number.NaN],
+    ['returns a negative value', () => -1],
+    ['returns infinity', () => Number.POSITIVE_INFINITY],
+  ])(
+    'makes an operation terminal when its retry delay %s',
+    async (_label, delay) => {
+      const storage = new FakeStorage();
+      const handler = vi.fn(async () => {
+        throw new Error('retryable handler failure');
+      });
+      const durability = createDurability(
+        contextFor(storage),
+        { work: handler },
+        { retries: { delay, maxAttempts: 5 } }
+      );
+
+      await durability.work({ id: 'policy:1', payload: null });
+      await vi.waitFor(async () => {
+        await expect(
+          durability.work.getResult('policy:1')
+        ).resolves.toMatchObject({
+          status: 'failed',
+          attempt: 1,
+          error: {
+            classification: 'retry_policy_error',
+            name: 'DurableRetryPolicyError',
+            outcomeMayBeUnknown: false,
+          },
+        });
+      });
+      const state = await durability.work.getResult('policy:1');
+      if (state.status !== 'failed') {
+        throw new Error('Expected a terminal retry policy failure');
+      }
+      expect(state.error.message).not.toContain('secret policy');
+      expect(state.error.remediation).toContain('retry delay callback');
+      await vi.waitFor(() => expect(storage.alarmAt).toBeNull());
+      await durability.alarm();
+      expect(handler).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('aborts timed-out handlers and stops non-retryable failures', async () => {
     vi.useFakeTimers();
@@ -440,8 +868,11 @@ describe('createDurability', () => {
       status: 'failed',
       attempt: 1,
       error: {
+        classification: 'handler_timeout',
         name: 'DurableAttemptTimeoutError',
         message: 'Durable operation "timeout" timed out after 100ms',
+        outcomeMayBeUnknown: true,
+        remediation: null,
       },
     });
 
@@ -453,8 +884,11 @@ describe('createDurability', () => {
         status: 'failed',
         attempt: 1,
         error: {
+          classification: 'handler_error',
           name: 'NonRetryableError',
           message: 'invalid recipient',
+          outcomeMayBeUnknown: false,
+          remediation: null,
         },
       });
     });
@@ -532,6 +966,64 @@ describe('createDurability', () => {
       platform,
     });
     expect(storage.alarmAt).toBeNull();
+  });
+
+  it('does not classify a named-alarm deletion storage failure as handler failure', async () => {
+    const storage = new FakeStorage();
+    const cleanup = vi.fn(async () => {
+      if (cleanup.mock.calls.length === 1) {
+        storage.nodeSql.beforeExec = (query) => {
+          if (query.includes('DELETE FROM durability_alarms')) {
+            storage.nodeSql.beforeExec = undefined;
+            throw new Error('injected named alarm persistence failure');
+          }
+        };
+      }
+    });
+    const durability = createDurability(
+      contextFor(storage),
+      {},
+      { alarms: { cleanup } }
+    );
+
+    await durability.alarm.cleanup(Date.now());
+    storage.alarmAt = null;
+    await expect(durability.alarm()).rejects.toThrow(
+      'injected named alarm persistence failure'
+    );
+
+    const rows = storage.sql
+      .exec<{
+        attempt: number;
+        failure_kind: string | null;
+        last_error: string | null;
+        status: string;
+      }>(
+        `SELECT status, attempt, failure_kind, last_error
+         FROM durability_alarms WHERE name = 'cleanup'`
+      )
+      .toArray();
+    expect(rows).toEqual([
+      {
+        status: 'pending',
+        attempt: 1,
+        failure_kind: null,
+        last_error: null,
+      },
+    ]);
+
+    const recovered = createDurability(
+      contextFor(storage),
+      {},
+      { alarms: { cleanup } }
+    );
+    await recovered.alarm();
+    expect(cleanup).toHaveBeenCalledTimes(2);
+    expect(
+      storage.sql
+        .exec(`SELECT name FROM durability_alarms WHERE name = 'cleanup'`)
+        .toArray()
+    ).toEqual([]);
   });
 
   it('runs due names and keeps the next named alarm scheduled', async () => {
@@ -625,6 +1117,65 @@ describe('createDurability', () => {
 
     expect(storage.alarmAt).toBe(Date.now() + 750);
   });
+
+  it.each([
+    [
+      'throws',
+      () => {
+        throw new Error('secret named policy failure');
+      },
+    ],
+    ['returns NaN', () => Number.NaN],
+    ['returns a negative value', () => -1],
+    ['returns infinity', () => Number.POSITIVE_INFINITY],
+  ])(
+    'makes a named alarm terminal when its retry delay %s',
+    async (_label, delay) => {
+      const storage = new FakeStorage();
+      const cleanup = vi.fn(async () => {
+        throw new Error('retry cleanup');
+      });
+      const durability = createDurability(
+        contextFor(storage),
+        {},
+        {
+          alarms: { cleanup },
+          alarmMethods: {
+            cleanup: { retries: { delay, maxAttempts: 5 } },
+          },
+        }
+      );
+
+      await durability.alarm.cleanup(Date.now());
+      storage.alarmAt = null;
+      await durability.alarm();
+
+      const state = storage.sql
+        .exec<{
+          attempt: number;
+          failure_kind: string | null;
+          last_error: string | null;
+          last_error_name: string | null;
+          status: string;
+        }>(
+          `SELECT status, attempt, failure_kind, last_error_name, last_error
+           FROM durability_alarms WHERE name = 'cleanup'`
+        )
+        .toArray();
+      expect(state).toMatchObject([
+        {
+          status: 'failed',
+          attempt: 1,
+          failure_kind: 'retry_policy_error',
+          last_error_name: 'DurableRetryPolicyError',
+        },
+      ]);
+      expect(state[0]?.last_error).not.toContain('secret named policy');
+      expect(storage.alarmAt).toBeNull();
+      await durability.alarm();
+      expect(cleanup).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('makes non-retryable named alarm failures terminal', async () => {
     const storage = new FakeStorage();

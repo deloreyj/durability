@@ -29,27 +29,30 @@ This separation is important. A package can claim an operation completed once wh
 
 ## Failure matrix
 
-| Boundary                      | Injection                                        | Invariant                                          |
-| ----------------------------- | ------------------------------------------------ | -------------------------------------------------- |
-| Baseline                      | Normal registration and execution                | One completed call and one effect                  |
-| Before side effect            | Handler throws twice                             | Retry reaches attempt three; one effect            |
-| Downstream RPC                | Receiver throws before commit                    | No phantom effect; retry recovers                  |
-| After idempotent effect       | Receiver commits, then loses the acknowledgement | Multiple deliveries, one effect                    |
-| After unprotected effect      | Receiver commits, then loses the acknowledgement | Duplicate effects are deliberately reproduced      |
-| Before side effect            | `DurableObjectState.abort()` resets the object   | Registration and alarm recover in a fresh instance |
-| After side effect             | Reset before completion persistence              | Stable receiver key prevents a duplicate           |
-| After unprotected side effect | Reset before completion persistence              | Duplicate effect is deliberately reproduced        |
-| Timeout                       | Handler honors `AbortSignal`                     | Timeout persists and a later attempt succeeds      |
-| Timeout                       | Handler ignores `AbortSignal`                    | Late work overlaps a retry but is deduplicated     |
-| Terminal policy               | `NonRetryableError`                              | One terminal attempt                               |
-| Retry policy                  | Every attempt throws                             | Five attempts, then durable failure                |
-| Registration                  | Twenty concurrent submissions of one ID          | One call record and one effect                     |
-| Type boundary                 | One ID reused by another operation               | `DuplicateDurableCallError`                        |
-| Logical alarm                 | First named-alarm attempt fails                  | Stable occurrence key across retry                 |
-| Logical alarm                 | Same name scheduled twice                        | Only the replacement occurrence runs               |
-| Concurrency                   | Twelve calls fail and become due together        | Bounded interleaving; every call completes once    |
+| Boundary                      | Injection                                        | Invariant                                           |
+| ----------------------------- | ------------------------------------------------ | --------------------------------------------------- |
+| Baseline                      | Normal registration and execution                | One completed call and one effect                   |
+| Before side effect            | Handler throws twice                             | Retry reaches attempt three; one effect             |
+| Downstream RPC                | Receiver throws before commit                    | No phantom effect; retry recovers                   |
+| After idempotent effect       | Receiver commits, then loses the acknowledgement | Multiple deliveries, one effect                     |
+| After unprotected effect      | Receiver commits, then loses the acknowledgement | Duplicate effects are deliberately reproduced       |
+| Result boundary               | Commit an effect, then return BigInt             | One terminal unknown-outcome failure; no redelivery |
+| Before side effect            | `DurableObjectState.abort()` resets the object   | Registration and alarm recover in a fresh instance  |
+| After side effect             | Reset before completion persistence              | Stable receiver key prevents a duplicate            |
+| After unprotected side effect | Reset before completion persistence              | Duplicate effect is deliberately reproduced         |
+| Timeout                       | Handler honors `AbortSignal`                     | Timeout persists and a later attempt succeeds       |
+| Timeout                       | Handler ignores `AbortSignal`                    | Late work overlaps a retry but is deduplicated      |
+| Terminal policy               | `NonRetryableError`                              | One terminal attempt                                |
+| Retry policy                  | Every attempt throws                             | Five attempts, then durable failure                 |
+| Retry policy                  | Operation delay callback throws                  | One terminal policy error; no hot alarm loop        |
+| Registration                  | Twenty concurrent submissions of one ID          | One call record and one effect                      |
+| Type boundary                 | One ID reused by another operation               | `DuplicateDurableCallError`                         |
+| Logical alarm                 | First named-alarm attempt fails                  | Stable occurrence key across retry                  |
+| Logical alarm                 | Same name scheduled twice                        | Only the replacement occurrence runs                |
+| Logical alarm                 | Retry delay returns NaN                          | One terminal policy error; physical alarm clears    |
+| Concurrency                   | Twelve calls fail and become due together        | Bounded interleaving; every call completes once     |
 
-The Worker-runtime tests additionally use Cloudflare's test controls to perform graceful eviction and immediate alarm delivery.
+The Worker-runtime tests additionally use Cloudflare's test controls to perform graceful eviction and immediate alarm delivery. They evict after terminal result/policy failures, prove no alarm is rearmed, and verify that manual replay of an unknown outcome is rejected without explicit acknowledgement.
 
 ## What this can and cannot prove
 
